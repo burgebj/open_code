@@ -5,7 +5,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Snapshot } from "../snapshot"
 import { Storage } from "@/storage/storage"
 import { Session } from "./session"
-import { MessageV2 } from "./message-v2"
+import { optional } from "@opencode-ai/core/schema"
 import { SessionID, MessageID, PartID } from "./schema"
 import { SessionRunState } from "./run-state"
 import { SessionSummary } from "./summary"
@@ -17,10 +17,25 @@ export const RevertInput = Schema.Struct({
 })
 export type RevertInput = Schema.Schema.Type<typeof RevertInput>
 
+export const PreviewItem = Schema.Struct({
+  id: MessageID,
+  text: Schema.String,
+})
+export type PreviewItem = Schema.Schema.Type<typeof PreviewItem>
+
+export const Preview = Schema.Struct({
+  userCount: Schema.Finite,
+  nextMessageID: optional(MessageID),
+  partID: optional(PartID),
+  items: Schema.Array(PreviewItem),
+})
+export type Preview = Schema.Schema.Type<typeof Preview>
+
 export interface Interface {
   readonly revert: (input: RevertInput) => Effect.Effect<Session.Info, Session.BusyError>
   readonly unrevert: (input: { sessionID: SessionID }) => Effect.Effect<Session.Info, Session.BusyError>
   readonly cleanup: (session: Session.Info) => Effect.Effect<void>
+  readonly preview: (input: { sessionID: SessionID }) => Effect.Effect<Preview | undefined, Session.NotFound>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionRevert") {}
@@ -34,6 +49,59 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const summary = yield* SessionSummary.Service
     const state = yield* SessionRunState.Service
+
+    const previewText = (message: SessionV1.WithParts) => {
+      const text = message.parts
+        .flatMap((part) => (part.type === "text" && !part.synthetic && part.text.trim() ? [part.text.trim()] : []))
+        .join("\n\n")
+      if (text) return text
+      const attachments = message.parts.flatMap((part) => (part.type === "file" ? [part.filename] : []))
+      if (attachments.length === 0) return ""
+      return attachments.map((name) => `[attachment:${name}]`).join(" ")
+    }
+
+    const messageAtOrAfter = (message: SessionV1.WithParts, boundary: SessionV1.WithParts) =>
+      message.info.time.created > boundary.info.time.created ||
+      (message.info.time.created === boundary.info.time.created && message.info.id >= boundary.info.id)
+    const messageBefore = (message: SessionV1.WithParts, boundary: SessionV1.WithParts) =>
+      message.info.time.created < boundary.info.time.created ||
+      (message.info.time.created === boundary.info.time.created && message.info.id < boundary.info.id)
+    const revertedUser = (message: SessionV1.WithParts, boundary: SessionV1.WithParts) =>
+      message.info.role === "user" && messageAtOrAfter(message, boundary)
+
+    const preview = Effect.fn("SessionRevert.preview")(function* (input: { sessionID: SessionID }) {
+      const session = yield* sessions.get(input.sessionID)
+      const revert = session.revert
+      if (!revert) return undefined
+      const messages = yield* sessions.messages({ sessionID: input.sessionID })
+      const boundary = messages.find((message) => message.info.id === revert.messageID)
+      if (!boundary) return undefined
+      if (revert.partID) {
+        const users = messages.filter((message) => revertedUser(message, boundary))
+        const items = [boundary, ...users.filter((message) => message.info.id !== boundary.info.id)].map((message) => ({
+          id: message.info.id,
+          text: previewText(message),
+        }))
+        return {
+          userCount: users.length,
+          nextMessageID: items[1]?.id,
+          partID: revert.partID,
+          items,
+        }
+      }
+      const items = messages
+        .filter((message) => revertedUser(message, boundary))
+        .map((message) => ({
+          id: message.info.id,
+          text: previewText(message),
+        }))
+      return {
+        userCount: items.length,
+        nextMessageID: items[1]?.id,
+        partID: undefined,
+        items,
+      }
+    })
 
     const revert = Effect.fn("SessionRevert.revert")(function* (input: RevertInput) {
       yield* state.assertNotBusy(input.sessionID)
@@ -71,7 +139,8 @@ const layer = Layer.effect(
       if (session.revert?.snapshot) yield* snap.restore(session.revert.snapshot)
       yield* snap.revert(patches)
       if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
-      const range = all.filter((msg) => msg.info.id >= rev.messageID)
+      const boundary = all.find((msg) => msg.info.id === rev.messageID)
+      const range = boundary ? all.filter((msg) => messageAtOrAfter(msg, boundary)) : []
       const diffs = yield* summary.computeDiff({ messages: range })
       yield* storage.write(["session_diff", input.sessionID], diffs).pipe(Effect.ignore)
       yield* events.publish(Session.Event.Diff, { sessionID: input.sessionID, diff: diffs })
@@ -102,11 +171,16 @@ const layer = Layer.effect(
       const sessionID = session.id
       const msgs = yield* sessions.messages({ sessionID }).pipe(Effect.orDie)
       const messageID = session.revert.messageID
+      const boundary = msgs.find((msg) => msg.info.id === messageID)
+      if (!boundary) {
+        yield* sessions.clearRevert(sessionID)
+        return
+      }
       const remove = [] as SessionV1.WithParts[]
       let target: SessionV1.WithParts | undefined
       for (const msg of msgs) {
-        if (msg.info.id < messageID) continue
-        if (msg.info.id > messageID) {
+        if (messageBefore(msg, boundary)) continue
+        if (msg.info.id !== messageID) {
           remove.push(msg)
           continue
         }
@@ -133,7 +207,7 @@ const layer = Layer.effect(
       yield* sessions.clearRevert(sessionID)
     })
 
-    return Service.of({ revert, unrevert, cleanup })
+    return Service.of({ revert, unrevert, cleanup, preview })
   }),
 )
 
