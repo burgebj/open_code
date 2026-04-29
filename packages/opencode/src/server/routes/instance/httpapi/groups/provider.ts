@@ -18,7 +18,7 @@ const ProviderAuthErrorName = Schema.Union([
   Schema.Literal("ProviderAuthOauthCallbackFailed"),
   Schema.Literal("ProviderAuthValidationFailed"),
 ])
-export class ProviderAuthApiError extends Schema.ErrorClass<ProviderAuthApiError>("ProviderAuthError")(
+export class ProviderAuthApiError extends Schema.ErrorClass<ProviderAuthApiError>("ProviderAuthApiError")(
   {
     name: ProviderAuthErrorName,
     data: Schema.Struct({

@@ -19,6 +19,15 @@ import { text } from "node:stream/consumers"
 import { Effect, Option } from "effect"
 
 type PluginAuth = NonNullable<Hooks["auth"]>
+type AuthSuccessResult =
+  | ({ type: "success"; provider?: string } & {
+      refresh: string
+      access: string
+      expires: number
+      enterpriseUrl?: string
+      accountId?: string
+    })
+  | ({ type: "success"; provider?: string } & { key: string; metadata?: Record<string, string> })
 
 const promptValue = <Value>(value: Option.Option<Value>) => {
   if (Option.isNone(value)) return Effect.die(new UI.CancelledError())
@@ -35,6 +44,31 @@ const cliTry = <Value>(message: string, fn: () => PromiseLike<Value>) =>
     try: fn,
     catch: (error) => new CliError({ message: message + errorMessage(error) }),
   })
+
+const saveAuthResult = Effect.fn("Cli.providers.saveAuthResult")(function* (
+  provider: string,
+  result: AuthSuccessResult,
+) {
+  const saveProvider = result.provider ?? provider
+  if ("refresh" in result) {
+    const { type: _, provider: __, refresh, access, expires, ...extraFields } = result
+    yield* put(saveProvider, {
+      type: "oauth",
+      refresh,
+      access,
+      expires,
+      ...extraFields,
+    })
+  }
+  if ("key" in result) {
+    yield* put(saveProvider, {
+      type: "api",
+      key: result.key,
+      ...(result.metadata ? { metadata: result.metadata } : {}),
+    })
+  }
+  return saveProvider
+})
 
 const handlePluginAuth = Effect.fn("Cli.providers.pluginAuth")(function* (
   plugin: { auth: PluginAuth },
@@ -110,24 +144,7 @@ const handlePluginAuth = Effect.fn("Cli.providers.pluginAuth")(function* (
         yield* spinner.stop("Failed to authorize", 1)
       }
       if (result.type === "success") {
-        const saveProvider = result.provider ?? provider
-        if ("refresh" in result) {
-          const { type: _, provider: __, refresh, access, expires, ...extraFields } = result
-          yield* put(saveProvider, {
-            type: "oauth",
-            refresh,
-            access,
-            expires,
-            ...extraFields,
-          })
-        }
-        if ("key" in result) {
-          yield* put(saveProvider, {
-            type: "api",
-            key: result.key,
-            ...(result.metadata ? { metadata: result.metadata } : {}),
-          })
-        }
+        yield* saveAuthResult(provider, result)
         yield* spinner.stop("Login successful")
       }
     }
@@ -143,24 +160,7 @@ const handlePluginAuth = Effect.fn("Cli.providers.pluginAuth")(function* (
         yield* Prompt.log.error("Failed to authorize")
       }
       if (result.type === "success") {
-        const saveProvider = result.provider ?? provider
-        if ("refresh" in result) {
-          const { type: _, provider: __, refresh, access, expires, ...extraFields } = result
-          yield* put(saveProvider, {
-            type: "oauth",
-            refresh,
-            access,
-            expires,
-            ...extraFields,
-          })
-        }
-        if ("key" in result) {
-          yield* put(saveProvider, {
-            type: "api",
-            key: result.key,
-            ...(result.metadata ? { metadata: result.metadata } : {}),
-          })
-        }
+        yield* saveAuthResult(provider, result)
         yield* Prompt.log.success("Login successful")
       }
     }

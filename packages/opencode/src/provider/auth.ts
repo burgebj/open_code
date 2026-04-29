@@ -164,7 +164,8 @@ const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service> = Layer.
       input: { providerID: ProviderV2.ID } & AuthorizeInput,
     ) {
       const { hooks, pending } = yield* InstanceState.get(state)
-      const method = hooks[input.providerID].methods[input.method]
+      const method = hooks[input.providerID]?.methods[input.method]
+      if (!method) return yield* new ValidationFailed({ field: "method", message: "Invalid auth method" })
       if (method.type !== "oauth") return
 
       if (method.prompts && input.inputs) {
@@ -178,17 +179,17 @@ const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service> = Layer.
 
       const result = yield* Effect.promise(() => method.authorize(input.inputs))
       pending.set(input.providerID, result)
-      return {
+      return new Authorization({
         url: result.url,
         method: result.method,
         instructions: result.instructions,
-      }
+      })
     })
 
     const callback = Effect.fn("ProviderAuth.callback")(function* (
       input: { providerID: ProviderV2.ID } & CallbackInput,
     ) {
-      const pending = (yield* InstanceState.get(state)).pending
+      const { pending } = yield* InstanceState.get(state)
       const match = pending.get(input.providerID)
       if (!match) return yield* new OauthMissing({ providerID: input.providerID })
       if (match.method === "code" && !input.code) {
@@ -199,9 +200,10 @@ const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service> = Layer.
         match.method === "code" ? match.callback(input.code!) : match.callback(),
       )
       if (!result || result.type !== "success") return yield* new OauthCallbackFailed({})
+      const providerID = (result.provider as ProviderV2.ID | undefined) ?? input.providerID
 
       if ("key" in result) {
-        yield* auth.set(input.providerID, {
+        yield* auth.set(providerID, {
           type: "api",
           key: result.key,
           ...(result.metadata ? { metadata: result.metadata } : {}),
@@ -210,7 +212,7 @@ const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service> = Layer.
 
       if ("refresh" in result) {
         const { type: _, provider: __, refresh, access, expires, ...extra } = result
-        yield* auth.set(input.providerID, {
+        yield* auth.set(providerID, {
           type: "oauth",
           access,
           refresh,
