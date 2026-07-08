@@ -34,6 +34,25 @@ function cookie(locale: Locale) {
   return `oc_locale=${encodeURIComponent(locale)}; Path=/; Max-Age=31536000; SameSite=Lax`
 }
 
+const RTL_LOCALES: Record<string, "rtl"> = {
+  ar: "rtl",  // Arabic
+  ckb: "rtl", // Central Kurdish / Sorani
+  dv: "rtl",  // Divehi / Maldivian
+  fa: "rtl",  // Persian / Farsi
+  he: "rtl",  // Hebrew
+  prs: "rtl", // Dari (Afghan Persian)
+  ps: "rtl",  // Pashto
+  sd: "rtl",  // Sindhi
+  ug: "rtl",  // Uyghur
+  ur: "rtl",  // Urdu
+  yi: "rtl",  // Yiddish
+}
+const DIR_DEFAULT = "ltr"
+
+function localeDir(locale: Locale) {
+  return RTL_LOCALES[locale] ?? DIR_DEFAULT
+}
+
 const LOCALES: readonly Locale[] = [
   "en",
   "zh",
@@ -225,6 +244,7 @@ export const { use: useLanguage, provider: LanguageProvider } = createSimpleCont
     createEffect(() => {
       if (typeof document !== "object") return
       document.documentElement.lang = locale()
+      document.documentElement.dir = localeDir(locale())
       document.cookie = cookie(locale())
     })
 
