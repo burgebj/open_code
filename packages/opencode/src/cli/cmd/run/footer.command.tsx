@@ -4,6 +4,7 @@ import { useKeyboard, type JSX } from "@opentui/solid"
 import fuzzysort from "fuzzysort"
 import { createEffect, createMemo, createSignal, type Accessor } from "solid-js"
 import { RunFooterMenu, createFooterMenuState, type RunFooterMenuItem } from "./footer.menu"
+import { recordSkillUsage, getTopRecentSkills } from "@opencode-ai/core/util/recent-skills"
 import type { RunFooterTheme } from "./theme"
 import type { FooterQueuedPrompt, FooterSubagentTab, RunCommand, RunInput, RunProvider } from "./types"
 
@@ -37,6 +38,7 @@ type VariantEntry = PanelEntry & {
 
 type SkillEntry = PanelEntry & {
   name: string
+  template?: string
 }
 
 type SubagentEntry = PanelEntry & {
@@ -211,6 +213,7 @@ function PanelShell(props: {
   theme: Accessor<RunFooterTheme>
   inputRef: (input: InputRenderable) => void
   onQuery: (query: string) => void
+  onKeyDown?: (event: KeyEvent) => void
   children: JSX.Element
   dark?: boolean
   chrome?: "default" | "minimal"
@@ -260,6 +263,7 @@ function PanelShell(props: {
           placeholderColor={props.theme().muted}
           cursorColor={props.theme().highlight}
           onInput={props.onQuery}
+          onKeyDown={props.onKeyDown}
           ref={(input) => {
             props.inputRef(input)
             input.traits = { status: "FILTER" }
@@ -783,10 +787,27 @@ export function RunSkillSelectBody(props: {
         description: item.description?.replace(/\s+/g, " ").trim() || undefined,
         keywords: `skill ${item.name} ${item.description ?? ""}`,
         name: item.name,
+        template: item.template,
       }))
       .sort((a, b) => a.display.localeCompare(b.display)),
   )
-  const items = createMemo<SkillEntry[]>(() => match(query(), entries()))
+  const recentEntries = createMemo<SkillEntry[]>(() => {
+    if (query()) return []
+    return getTopRecentSkills(5).map((recent) => {
+      const full = entries().find((e) => e.name === recent)
+      return {
+        category: "",
+        display: recent,
+        description: full?.description,
+        keywords: `skill ${recent}`,
+        name: recent,
+        template: full?.template,
+      }
+    })
+  })
+  const allEntries = createMemo<SkillEntry[]>(() => [...recentEntries(), ...entries()])
+  const filteredEntries = createMemo<SkillEntry[]>(() => match(query(), allEntries()))
+  const items = filteredEntries
   const menu = createFooterMenuState({ count: () => items().length, limit: PANEL_LIST_ROWS })
   const select = () => {
     const item = items()[menu.selected()]
@@ -794,6 +815,7 @@ export function RunSkillSelectBody(props: {
       return
     }
 
+    recordSkillUsage(item.name)
     props.onSelect(item.name)
   }
 
@@ -815,7 +837,7 @@ export function RunSkillSelectBody(props: {
       title="Skills"
       query={query()}
       count={items().length}
-      total={entries().length}
+      total={allEntries().length}
       placeholder="Search"
       theme={props.theme}
       inputRef={(input) => {
