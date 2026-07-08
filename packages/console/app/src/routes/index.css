@@ -1163,20 +1163,17 @@ body {
     border-top: 1px solid var(--color-border-weak);
     display: flex;
     flex-direction: row;
-
-    @media (max-width: 65rem) {
-      border-bottom: 1px solid var(--color-border-weak);
-    }
+    flex-wrap: nowrap;
+    justify-content: center;
 
     [data-slot="cell"] {
-      flex: 1;
-      text-align: center;
+      flex: none;
 
       a {
         text-decoration: none;
-        padding: 2rem 0;
-        width: 100%;
-        display: block;
+        padding: 2rem 1.5rem;
+        display: inline-block;
+        white-space: nowrap;
 
         span {
           color: var(--color-text-weak);
@@ -1188,7 +1185,6 @@ body {
       }
 
       a:hover {
-        background: var(--color-background-weak);
         text-decoration: underline;
         text-underline-offset: var(--space-1);
         text-decoration-thickness: 1px;
@@ -1196,27 +1192,39 @@ body {
     }
 
     [data-slot="cell"] + [data-slot="cell"] {
-      border-left: 1px solid var(--color-border-weak);
-
-      @media (max-width: 40rem) {
-        border-left: none;
+      a {
+        border-left: 1px solid var(--color-border-weak);
       }
     }
 
-    /* Mobile: third column on its own row */
-    @media (max-width: 25rem) {
-      flex-wrap: wrap;
+    @media (min-width: 26.5625rem) and (max-width: 40rem) {
+      gap: clamp(0rem, 3vw, 2.5rem);
 
       [data-slot="cell"] {
-        flex: 1 0 100%;
-        border-left: none;
-        border-top: 1px solid var(--color-border-weak);
+        flex: 0 0 auto;
+
+        a {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 2rem clamp(0.5rem, 2vw, 1.5rem);
+          min-width: clamp(2.75rem, 11vw, 7.5rem);
+          min-height: 5.5rem;
+          text-align: center;
+        }
       }
 
-      [data-slot="cell"]:nth-child(1) {
-        border-top: none;
+      [data-slot="cell"] + [data-slot="cell"] {
+        a {
+          border-left: none;
+        }
+      }
+
+      [data-slot="cell"] a:hover {
+        background: var(--color-background-weak);
       }
     }
+
   }
 
   [data-component="legal"] {
