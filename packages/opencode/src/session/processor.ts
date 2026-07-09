@@ -314,7 +314,9 @@ const layer = Layer.effect(
 
           case "tool-input-start":
             if (ctx.assistantMessage.summary) {
-              throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
+              // throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
+              yield* Effect.logWarning("Skipping tool call during summary generation", { tool: value.name })
+              return
             }
             yield* ensureToolCall(value)
             return
@@ -330,7 +332,9 @@ const layer = Layer.effect(
 
           case "tool-call": {
             if (ctx.assistantMessage.summary) {
-              throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
+              // throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
+              yield* Effect.logWarning("Skipping tool call during summary generation", { tool: value.name })
+              return
             }
             yield* ensureToolCall(value)
             const input = isRecord(value.input) ? value.input : { value: value.input }
