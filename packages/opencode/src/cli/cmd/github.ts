@@ -2,7 +2,15 @@ import { Effect } from "effect"
 import { cmd } from "./cmd"
 import { effectCmd } from "../effect-cmd"
 
-export { extractResponseText, formatPromptTooLargeError, parseGitHubRemote } from "./github.shared"
+export {
+  extractResponseText,
+  formatPromptTooLargeError,
+  GITHUB_RUN_METADATA_KEY,
+  GITHUB_RUN_RESUME_PROMPT,
+  githubRunPrompt,
+  parseGitHubRemote,
+  shouldSendContinuation,
+} from "./github.shared"
 
 export const GithubInstallCommand = effectCmd({
   command: "install",
