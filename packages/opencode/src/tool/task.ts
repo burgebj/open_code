@@ -9,17 +9,29 @@ import { MessageV2 } from "../session/message-v2"
 import { Agent } from "../agent/agent"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import type { SessionPrompt } from "../session/prompt"
+import { writeMarker as writeMessageMarker } from "./message"
+import { Messaging } from "../messaging"
 import { Config } from "@/config/config"
-import { Effect, Exit, Schema, Scope } from "effect"
+import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
+import { Effect, Exit, Option, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
+import { Interrupt } from "../session/interrupt"
+import { EventV2Bridge } from "@/event-v2-bridge"
+import { TaskEvent } from "@opencode-ai/schema/task-event"
 
 export interface TaskPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
   resolvePromptParts(template: string): Effect.Effect<SessionPrompt.PromptInput["parts"]>
   prompt(input: SessionPrompt.PromptInput): Effect.Effect<SessionV1.WithParts>
 }
+
+export const Event = {
+  Completed: TaskEvent.Completed,
+}
+
+
 
 const id = "task"
 const BACKGROUND_DESCRIPTION = [
@@ -49,6 +61,21 @@ const BaseParameterFields = {
       "This should only be set if you mean to resume a previous task (you can pass a prior task_id and the task will continue the same subagent session as before instead of creating a fresh one)",
   }),
   command: Schema.optional(Schema.String).annotate({ description: "The command that triggered this task" }),
+  message_allow: Schema.optional(Schema.Array(Schema.String)).annotate({
+    description:
+      "Optional slugs (other task_ids you spawn) this subagent may message. Empty/omitted → parent only.",
+  }),
+  completion: Schema.optional(Schema.Literals(["full", "terse"])).annotate({
+    description: "Completion display mode for this dispatch (default: full — the full child output is shown inline)",
+  }),
+  context: Schema.optional(Schema.Literals(["full", "sparse"])).annotate({
+    description:
+      "Context mode for the subagent: 'full' sends all instruction files and skills; 'sparse' sends only the project AGENTS.md chain, dropping global instructions, skills, and MCP docs (default: full)",
+  }),
+  wake_on_message: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "When true, if the dispatched child agent becomes idle and a sibling or coordinator message lands in its inbox, the child will be woken to process it instead of the message sitting undelivered",
+  }),
 }
 
 const BaseParameters = Schema.Struct(BaseParameterFields)
@@ -61,22 +88,77 @@ export const Parameters = Schema.Struct({
   }),
 })
 
-function renderOutput(input: {
+// Escape untrusted strings rendered into the <task>/<summary> framing.
+function escapeBody(body: string) {
+  return body.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+}
+
+export function renderOutput(input: {
   sessionID: SessionID
-  state: "running" | "completed" | "error"
+  state: "running" | "completed" | "error" | "aborted"
   summary?: string
   text: string
 }) {
-  const tag = input.state === "error" ? "task_error" : "task_result"
+  const tag = input.state === "error" ? "task_error" : input.state === "aborted" ? "task_aborted" : "task_result"
   return [
     `<task id="${input.sessionID}" state="${input.state}">`,
-    ...(input.summary ? [`<summary>${input.summary}</summary>`] : []),
+    ...(input.summary ? [`<summary>${escapeBody(input.summary)}</summary>`] : []),
     `<${tag}>`,
     input.text,
     `</${tag}>`,
     "</task>",
   ].join("\n")
 }
+
+function renderMessage(input: { sessionID: SessionID; body: string }) {
+  return [
+    `<task id="${input.sessionID}" state="awaiting_reply">`,
+    `<summary>Subagent sent a message and is awaiting your reply</summary>`,
+    `<message>`,
+    escapeBody(input.body),
+    `</message>`,
+    `Reply with the message tool: message(target:"subagent", task_id:"${input.sessionID}", body:"...").`,
+    "</task>",
+  ].join("\n")
+}
+
+export function childResultBlock(result: Record<string, unknown> | undefined): string {
+  if (!result) return ""
+  return `\n\n<task_return>\n${JSON.stringify(result, null, 2)}\n</task_return>`
+}
+
+export const TERSE_TAIL_CHARS = 500
+
+export function resolveCompletionMode(
+  dispatch: "full" | "terse" | undefined,
+  agent: Agent.Info,
+  cfg: ConfigV1.Info,
+): "full" | "terse" {
+  return dispatch ?? agent.completion ?? cfg.task?.completion ?? "full"
+}
+
+export function resolveContextMode(
+  dispatch: "full" | "sparse" | undefined,
+  agent: Agent.Info,
+  cfg: ConfigV1.Info,
+): "full" | "sparse" {
+  return dispatch ?? agent.context ?? cfg.task?.context ?? "full"
+}
+
+function terseText(
+  fullText: string,
+  result: Record<string, unknown> | undefined,
+  childID: string,
+  slug: string | undefined,
+) {
+  const parts: string[] = []
+  if (result) parts.push(JSON.stringify(result, null, 2))
+  if (fullText) parts.push(`…${fullText.slice(-TERSE_TAIL_CHARS)}`)
+  parts.push(`full result: task session ${childID}${slug ? ` (task_id: ${slug})` : ""}`)
+  return parts.join("\n\n")
+}
+
+export const WAKE_BUDGET_DEFAULT = 5
 
 export const TaskTool = Tool.define(
   id,
@@ -88,12 +170,69 @@ export const TaskTool = Tool.define(
     const scope = yield* Scope.Scope
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const interrupt = yield* Interrupt.Service
+    const messaging = yield* Messaging.Service
+    const events = yield* EventV2Bridge.Service
+
+    const completedPayload = Effect.fn("TaskTool.completedPayload")(function* (
+      sessionID: SessionID,
+      parentSessionID: SessionID,
+      status: "ok" | "error" | "aborted",
+      startedAt: number,
+    ) {
+      const base = { sessionID, parentSessionID, status }
+      const exit = yield* Effect.exit(
+        Effect.gen(function* () {
+          const session = yield* sessions.get(sessionID).pipe(Effect.option)
+          const s = Option.getOrUndefined(session)
+          const messages = yield* sessions.messages({ sessionID }).pipe(Effect.option)
+          const msgs = Option.getOrElse(messages, () => [] as SessionV1.WithParts[])
+
+          const elapsedMs = Date.now() - startedAt
+
+          let input = 0
+          let output = 0
+          let reasoning = 0
+          let cacheRead = 0
+          let cacheWrite = 0
+          let totalCost = 0
+          for (const msg of msgs) {
+            if (msg.info.role !== "assistant") continue
+            input += msg.info.tokens?.input ?? 0
+            output += msg.info.tokens?.output ?? 0
+            reasoning += msg.info.tokens?.reasoning ?? 0
+            cacheRead += msg.info.tokens?.cache?.read ?? 0
+            cacheWrite += msg.info.tokens?.cache?.write ?? 0
+            totalCost += msg.info.cost ?? 0
+          }
+
+          return {
+            sessionID,
+            parentSessionID,
+            status,
+            slug: s?.slug,
+            agent: s?.agent,
+            model: s?.model ? `${s.model.providerID}/${s.model.id}` : undefined,
+            variant: s?.model?.variant,
+            elapsedMs,
+            tokens: { input, output, reasoning, cacheRead, cacheWrite },
+            cost: totalCost,
+            result: s?.result,
+          }
+        }),
+      )
+      if (Exit.isSuccess(exit)) return exit.value
+      return base
+    })
 
     const run = Effect.fn("TaskTool.execute")(function* (
       params: Schema.Schema.Type<typeof Parameters>,
       ctx: Tool.Context,
     ) {
       const cfg = yield* config.get()
+      const callingAgent = yield* agent.get(ctx.agent)
+      const completionMode = resolveCompletionMode(params.completion, callingAgent!, cfg)
+      const contextMode = resolveContextMode(params.context, callingAgent!, cfg)
       const runInBackground = params.background === true
       if (runInBackground && !flags.experimentalBackgroundSubagents) {
         return yield* Effect.fail(
@@ -119,7 +258,20 @@ export const TaskTool = Tool.define(
       }
 
       const session = params.task_id
-        ? yield* sessions.get(SessionID.make(params.task_id)).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+        ? yield* sessions.get(SessionID.make(params.task_id)).pipe(
+            Effect.flatMap((s) => {
+              if (s.parentID !== ctx.sessionID)
+                return Effect.fail(new Error(`task_id ${params.task_id} is not a child of this session`))
+              return Effect.succeed(s)
+            }),
+            Effect.catchCause((cause) => {
+              // If the session doesn't exist at all, treat as not-found → create fresh.
+              // If it exists but parentage check failed, propagate the error.
+              const err = cause.toString()
+              if (err.includes("is not a child of this session")) return Effect.failCause(cause)
+              return Effect.succeed(undefined)
+            }),
+          )
         : undefined
       const parent = yield* sessions.get(ctx.sessionID)
       const childPermission = deriveSubagentSessionPermission({
@@ -155,7 +307,13 @@ export const TaskTool = Tool.define(
                 ),
             ),
           ],
+          ...(contextMode === "sparse" ? { contextMode } : {}),
         }))
+
+      if (params.task_id) yield* messaging.registerSlug(params.task_id, nextSession.id)
+      yield* messaging.setAllow(nextSession.id, [...(params.message_allow ?? [])])
+      if (params.wake_on_message === true)
+        yield* messaging.setWakePolicy({ sessionID: nextSession.id, budget: WAKE_BUDGET_DEFAULT })
 
       const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
         Effect.provideService(Database.Service, database),
@@ -200,10 +358,27 @@ export const TaskTool = Tool.define(
       })
 
       const inject = Effect.fn("TaskTool.injectBackgroundResult")(function* (
-        state: "completed" | "error",
+        state: "completed" | "error" | "aborted",
         text: string,
+        reason?: string,
       ) {
         const currentParent = yield* sessions.get(ctx.sessionID)
+        const child = yield* sessions.get(nextSession.id).pipe(Effect.option)
+        const childVal = Option.getOrUndefined(child)
+        const frameBody =
+          completionMode === "terse"
+            ? terseText(text, childVal?.result, nextSession.id, childVal?.slug)
+            : renderOutput({
+                sessionID: nextSession.id,
+                state,
+                summary:
+                  state === "completed"
+                    ? `Background task completed: ${params.description}`
+                    : state === "aborted"
+                      ? `Background task aborted: ${reason ?? params.description}`
+                      : `Background task failed: ${params.description}`,
+                text,
+              }) + childResultBlock(childVal?.result)
         yield* ops
           .prompt({
             sessionID: ctx.sessionID,
@@ -213,31 +388,53 @@ export const TaskTool = Tool.define(
               {
                 type: "text",
                 synthetic: true,
-                text: renderOutput({
-                  sessionID: nextSession.id,
-                  state,
-                  summary:
-                    state === "completed"
-                      ? `Background task completed: ${params.description}`
-                      : `Background task failed: ${params.description}`,
-                  text,
-                }),
+                text: frameBody,
               },
             ],
           })
           .pipe(Effect.ignore, Effect.forkIn(scope, { startImmediately: true }))
       })
 
-      const notify = Effect.fn("TaskTool.notifyBackgroundResult")(function* (jobID: string) {
+      const notify = Effect.fn("TaskTool.notifyBackgroundResult")(function* (jobID: SessionID) {
         yield* background.wait({ id: jobID }).pipe(
-          Effect.flatMap((result) => {
-            if (result.info?.status === "completed") return inject("completed", result.info.output ?? "")
-            if (result.info?.status === "error") return inject("error", result.info.error ?? "")
-            return Effect.void
-          }),
+          Effect.flatMap((result) =>
+            Effect.gen(function* () {
+              // A graceful cancel completes normally (status "completed") but has a terminal
+              // record; a hard abort settles "cancelled". Both must render as aborted.
+              const aborted = yield* interrupt.terminal(jobID)
+              if (Option.isSome(aborted)) {
+                yield* events.publish(Event.Completed, yield* completedPayload(jobID, ctx.sessionID, "aborted", startedAt))
+                return yield* inject("aborted", result.info?.output ?? "", aborted.value.reason)
+              }
+              if (result.info?.status === "completed") {
+                yield* events.publish(Event.Completed, yield* completedPayload(jobID, ctx.sessionID, "ok", startedAt))
+                return yield* inject("completed", result.info.output ?? "")
+              }
+              if (result.info?.status === "error") {
+                yield* events.publish(Event.Completed, yield* completedPayload(jobID, ctx.sessionID, "error", startedAt))
+                return yield* inject("error", result.info.error ?? "")
+              }
+              if (result.info?.status === "cancelled") {
+                yield* events.publish(Event.Completed, yield* completedPayload(jobID, ctx.sessionID, "aborted", startedAt))
+                return yield* inject("aborted", result.info.output ?? "", "Aborted")
+              }
+              return
+            }),
+          ),
           Effect.forkIn(scope, { startImmediately: true }),
         )
       })
+
+      // Tracks whether a notify() fiber was forked to own this run's terminal
+      // task.completed event. When true, the foreground release block must NOT
+      // also emit (avoids double-fire); when false on a parent-interrupt, the
+      // release block emits the terminal event itself (avoids zero-fire).
+      let notified = false
+
+      // Clear any stale interrupt/terminal state from a prior run of this session
+      // before starting (or extending) so a reused task_id doesn't inherit a
+      // cancelled terminal record from its previous run.
+      yield* interrupt.clear(nextSession.id)
 
       if (yield* background.extend({ id: nextSession.id, run: runTask() })) {
         return {
@@ -256,18 +453,20 @@ export const TaskTool = Tool.define(
         }
       }
 
+      const startedAt = Date.now()
       const info = yield* background.start({
         id: nextSession.id,
         type: id,
         title: params.description,
         metadata,
-        onPromote: Effect.all([
-          ctx.metadata({
+        onPromote: Effect.gen(function* () {
+          notified = true
+          yield* ctx.metadata({
             title: params.description,
             metadata: { ...metadata, background: true, jobId: nextSession.id },
-          }),
-          notify(nextSession.id),
-        ]),
+          })
+          yield* notify(nextSession.id)
+        }),
         run: runTask().pipe(Effect.onInterrupt(() => ops.cancel(nextSession.id))),
       })
 
@@ -289,7 +488,8 @@ export const TaskTool = Tool.define(
       }
 
       if (runInBackground) {
-        yield* notify(info.id)
+        notified = true
+        yield* notify(SessionID.make(info.id))
         return backgroundResult()
       }
 
@@ -306,23 +506,104 @@ export const TaskTool = Tool.define(
         }),
         () =>
           Effect.gen(function* () {
-            const result = yield* Effect.raceFirst(
-              background.wait({ id: nextSession.id }).pipe(Effect.map((waited) => waited.info)),
-              background.waitForPromotion(nextSession.id),
+            const outcome = yield* Effect.raceFirst(
+              Effect.raceFirst(
+                background.wait({ id: nextSession.id }).pipe(Effect.map((waited) => ({ kind: "settled" as const, info: waited.info }))),
+                background.waitForPromotion(nextSession.id).pipe(Effect.map((info) => ({ kind: "promoted" as const, info }))),
+              ),
+              background.waitForMessage(nextSession.id).pipe(Effect.map((payload) => ({ kind: "message" as const, payload }))),
             )
+            if (outcome.kind === "message") {
+              // Child is parked awaiting the parent's reply and has been backgrounded;
+              // fork notify so its eventual completion is still delivered to the parent.
+              notified = true
+              yield* notify(nextSession.id)
+              // Visible "✉ Message from subagent" marker in the PARENT (this) transcript.
+              // The tool's renderMessage output (returned below) is what the MODEL sees as
+              // its tool-call result; the marker is what the HUMAN sees as a distinct row.
+              // Best-effort: a marker write failure must not break the tool's return.
+              yield* writeMessageMarker(sessions, {
+                sessionID: ctx.sessionID,
+                peer: "subagent",
+                body: outcome.payload.body,
+                expectReply: true,
+              }).pipe(Effect.ignore)
+              return {
+                title: params.description,
+                metadata,
+                output: renderMessage({ sessionID: nextSession.id, body: outcome.payload.body }),
+              }
+            }
+            if (outcome.kind === "promoted") return backgroundResult()
+            const result = outcome.info
             if (result?.metadata?.background === true) return backgroundResult()
-            if (result?.status === "error") return yield* Effect.fail(new Error(result.error ?? "Task failed"))
-            if (result?.status === "cancelled") return yield* Effect.fail(new Error("Task cancelled"))
+            const child = yield* sessions.get(nextSession.id).pipe(Effect.option)
+            const childVal = Option.getOrUndefined(child)
+            const childResult = childVal?.result
+            if (result?.status === "error") {
+              yield* events.publish(Event.Completed, yield* completedPayload(nextSession.id, ctx.sessionID, "error", startedAt))
+              return yield* Effect.fail(new Error(result.error ?? "Task failed"))
+            }
+          if (result?.status === "cancelled") {
+            const aborted = yield* interrupt.terminal(nextSession.id)
+            yield* events.publish(Event.Completed, yield* completedPayload(nextSession.id, ctx.sessionID, "aborted", startedAt))
+            const outputText = result?.output ?? ""
             return {
               title: params.description,
               metadata,
-              output: renderOutput({ sessionID: nextSession.id, state: "completed", text: result?.output ?? "" }),
+              output:
+                completionMode === "terse"
+                  ? terseText(outputText, childResult, nextSession.id, childVal?.slug)
+                  : renderOutput({
+                      sessionID: nextSession.id,
+                      state: "aborted",
+                      summary: Option.isSome(aborted) ? `Aborted: ${aborted.value.reason}` : "Aborted",
+                      text: outputText,
+                    }) + childResultBlock(childResult),
             }
+          }
+          const aborted = yield* interrupt.terminal(nextSession.id)
+          if (Option.isSome(aborted)) {
+            yield* events.publish(Event.Completed, yield* completedPayload(nextSession.id, ctx.sessionID, "aborted", startedAt))
+            const outputText = result?.output ?? ""
+            return {
+              title: params.description,
+              metadata,
+              output:
+                completionMode === "terse"
+                  ? terseText(outputText, childResult, nextSession.id, childVal?.slug)
+                  : renderOutput({
+                      sessionID: nextSession.id,
+                      state: "aborted",
+                      summary: `Aborted: ${aborted.value.reason}`,
+                      text: outputText,
+                    }) + childResultBlock(childResult),
+            }
+          }
+          yield* events.publish(Event.Completed, yield* completedPayload(nextSession.id, ctx.sessionID, "ok", startedAt))
+          const outputText = result?.output ?? ""
+          return {
+            title: params.description,
+            metadata,
+            output:
+              completionMode === "terse"
+                ? terseText(outputText, childResult, nextSession.id, childVal?.slug)
+                : renderOutput({ sessionID: nextSession.id, state: "completed", text: outputText }) +
+                  childResultBlock(childResult),
+          }
           }),
         (_, exit) =>
           Effect.gen(function* () {
-            if (Exit.hasInterrupts(exit))
+            if (Exit.hasInterrupts(exit)) {
+              // Parent interrupted while waiting on a foreground child. notify was
+              // never forked (notified === false), so emit the terminal completion
+              // here — otherwise the dashboard never sees this node die (zero-fire).
+              // The promoted/message/background paths set notified=true and own
+              // their own completion, so skip to avoid double-fire.
+              if (!notified)
+                yield* events.publish(Event.Completed, yield* completedPayload(nextSession.id, ctx.sessionID, "aborted", startedAt))
               yield* Effect.all([cancel, background.cancel(nextSession.id)], { discard: true })
+            }
           }).pipe(
             Effect.ensuring(
               Effect.sync(() => {

@@ -163,6 +163,16 @@ export const Info = Schema.Struct({
       }),
     }),
   ),
+  task: Schema.optional(
+    Schema.Struct({
+      completion: Schema.optional(Schema.Literals(["full", "terse"])).annotate({
+        description: "Completion display mode for task dispatches (default: full)",
+      }),
+      context: Schema.optional(Schema.Literals(["full", "sparse"])).annotate({
+        description: "Context display mode for task dispatches (default: full)",
+      }),
+    }),
+  ).annotate({ description: "Task dispatch configuration" }),
   experimental: Schema.optional(
     Schema.Struct({
       disable_paste_summary: Schema.optional(Schema.Boolean),
@@ -178,6 +188,10 @@ export const Info = Schema.Struct({
       }),
       mcp_timeout: Schema.optional(PositiveInt).annotate({
         description: "Timeout in milliseconds for model context protocol (MCP) requests",
+      }),
+      subagent_interrupt: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Enable the subagent interrupt HTTP endpoint and TUI esc-with-reason UX. Server-controlled; reflects the OPENCODE_EXPERIMENTAL_SUBAGENT_INTERRUPT runtime flag.",
       }),
       policies: Schema.optional(Schema.mutable(Schema.Array(ConfigExperimental.Policy))).annotate({
         description: "Policy statements applied to supported resources, such as provider access",
