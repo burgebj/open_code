@@ -427,6 +427,47 @@ describe("run runtime queue", () => {
     expect(seen).toEqual(["one", "two"])
   })
 
+  test("runs queued prompts after interrupt aborts the active turn", async () => {
+    const ui = footer()
+    const seen: string[] = []
+    let abortActive: (() => void) | undefined
+    let pendingQueue: (() => number) | undefined
+
+    const task = runPromptQueue({
+      footer: ui.api,
+      bindInterrupt: (handle) => {
+        abortActive = handle.abortActive
+        pendingQueue = handle.pendingQueue
+      },
+      run: async (input, signal) => {
+        seen.push(input.text)
+        if (input.text !== "one") {
+          ui.api.close()
+          return
+        }
+
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            resolve()
+            return
+          }
+
+          signal.addEventListener("abort", () => resolve(), { once: true })
+        })
+      },
+    })
+
+    ui.submit("one")
+    await Promise.resolve()
+    ui.submit("two")
+    await Promise.resolve()
+    expect(pendingQueue?.()).toBe(1)
+    abortActive?.()
+    await task
+
+    expect(seen).toEqual(["one", "two"])
+  })
+
   test("close aborts the active run and drops pending queued work", async () => {
     const ui = footer()
     const seen: string[] = []
