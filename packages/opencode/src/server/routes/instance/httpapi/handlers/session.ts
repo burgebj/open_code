@@ -36,6 +36,7 @@ import {
   SummarizePayload,
   UpdatePayload,
 } from "../groups/session"
+import { NotFoundError } from "@/storage/storage"
 import { PermissionNotFoundError } from "../errors"
 import * as SessionError from "./session-errors"
 
@@ -176,7 +177,26 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     })
 
     const remove = Effect.fn("SessionHttpApi.remove")(function* (ctx: { params: { sessionID: SessionID } }) {
-      yield* SessionError.mapStorageNotFound(session.remove(ctx.params.sessionID))
+      const raw = ctx.params.sessionID as string
+      const ids = raw.includes(",") ? raw.split(",").map((s) => s.trim()).filter(Boolean) : [raw]
+
+      if (ids.length === 1) {
+        yield* SessionError.mapStorageNotFound(session.remove(ids[0] as SessionID))
+        return true
+      }
+
+      const notFound: string[] = []
+      for (const id of ids) {
+        yield* session.remove(id as SessionID).pipe(
+          Effect.catchIf(NotFoundError.isInstance, () => {
+            notFound.push(id)
+            return Effect.void
+          }),
+        )
+      }
+      if (notFound.length > 0) {
+        yield* Effect.logWarning("batch delete: some sessions not found", { notFound })
+      }
       return true
     })
 
