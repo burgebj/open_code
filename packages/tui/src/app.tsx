@@ -40,6 +40,7 @@ import { LocationProvider } from "./context/location"
 import { LocalProvider, useLocal } from "./context/local"
 import { PermissionProvider } from "./context/permission"
 import { DialogModel } from "./component/dialog-model"
+import { DialogUsage } from "./component/dialog-usage"
 import { useConnected } from "./component/use-connected"
 import { DialogMcp } from "./component/dialog-mcp"
 import { DialogStatus } from "./component/dialog-status"
@@ -636,6 +637,17 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         slashAliases: ["mo"],
         run: () => {
           dialog.replace(() => <DialogModel />)
+        },
+      },
+      {
+        name: "usage.show",
+        title: "Usage",
+        suggested: true,
+        category: "Session",
+        slashName: "usage",
+        slashAliases: ["cost"],
+        run: () => {
+          dialog.replace(() => <DialogUsage />)
         },
       },
       {
