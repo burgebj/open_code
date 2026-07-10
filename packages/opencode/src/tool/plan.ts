@@ -1,7 +1,10 @@
 import path from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { ConfigWorkflowV1 } from "@opencode-ai/core/v1/config/workflow"
 import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
+import { Agent } from "@/agent/agent"
+import { Config } from "@/config/config"
 import { Question } from "../question"
 import { Session } from "@/session/session"
 import { MessageV2 } from "../session/message-v2"
@@ -18,6 +21,8 @@ export const PlanExitTool = Tool.define(
     const session = yield* Session.Service
     const question = yield* Question.Service
     const provider = yield* Provider.Service
+    const config = yield* Config.Service
+    const agents = yield* Agent.Service
 
     return {
       description: EXIT_DESCRIPTION,
@@ -26,16 +31,18 @@ export const PlanExitTool = Tool.define(
         Effect.gen(function* () {
           const instance = yield* InstanceState.context
           const info = yield* session.get(ctx.sessionID)
+          const cfg = yield* config.get()
+          const worker = ConfigWorkflowV1.roles(cfg.workflow).worker
           const plan = path.relative(instance.worktree, Session.plan(info, instance))
           const answers = yield* question.ask({
             sessionID: ctx.sessionID,
             questions: [
               {
-                question: `Plan at ${plan} is complete. Would you like to switch to the build agent and start implementing?`,
-                header: "Build Agent",
+                question: `Plan at ${plan} is complete. Would you like to switch to the ${worker} agent and start implementing?`,
+                header: `${worker.charAt(0).toUpperCase() + worker.slice(1)} Agent`,
                 custom: false,
                 options: [
-                  { label: "Yes", description: "Switch to build agent and start implementing the plan" },
+                  { label: "Yes", description: `Switch to ${worker} agent and start implementing the plan` },
                   { label: "No", description: "Stay with plan agent to continue refining the plan" },
                 ],
               },
@@ -45,17 +52,21 @@ export const PlanExitTool = Tool.define(
 
           if (answers[0]?.[0] === "No") yield* new Question.RejectedError()
 
+          const workerAgent = yield* agents.get(worker)
           const messages = yield* session.messages({ sessionID: ctx.sessionID }).pipe(Effect.orDie)
           const lastUser = messages.findLast((item) => item.info.role === "user" && item.info.model)
           const model =
-            lastUser?.info.role === "user" && lastUser.info.model ? lastUser.info.model : yield* provider.defaultModel()
+            workerAgent?.model ??
+            (lastUser?.info.role === "user" && lastUser.info.model
+              ? lastUser.info.model
+              : yield* provider.defaultModel())
 
           const msg: SessionV1.User = {
             id: MessageID.ascending(),
             sessionID: ctx.sessionID,
             role: "user",
             time: { created: Date.now() },
-            agent: "build",
+            agent: worker,
             model,
           }
           yield* session.updateMessage(msg)
@@ -69,8 +80,8 @@ export const PlanExitTool = Tool.define(
           } satisfies SessionV1.TextPart)
 
           return {
-            title: "Switching to build agent",
-            output: "User approved switching to build agent. Wait for further instructions.",
+            title: `Switching to ${worker} agent`,
+            output: `User approved switching to ${worker} agent. Wait for further instructions.`,
             metadata: {},
           }
         }).pipe(Effect.orDie),
