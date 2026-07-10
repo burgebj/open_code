@@ -1282,7 +1282,7 @@ const layer = Layer.effect(
               ],
               tools,
               model,
-              toolChoice: format.type === "json_schema" ? "required" : undefined,
+              toolChoice: format.type === "json_schema" ? "required" : agent.toolChoice,
             })
 
             if (structured !== undefined) {
