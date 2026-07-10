@@ -3,6 +3,7 @@ import type { AssistantMessage, Message, Part, SessionStatus, UserMessage } from
 import { createMemo, mapArray, type Accessor } from "solid-js"
 import { reuseTimelineRows } from "./row-reconciliation"
 import { Timeline, TimelineRow } from "./rows"
+import { selectVisibleMessages, visiblePartsForMessage, type RevertBoundary } from "./revert"
 
 export { reuseTimelineRows } from "./row-reconciliation"
 
@@ -14,11 +15,14 @@ export function createTimelineProjection(input: {
   parts: (messageID: string) => Part[]
   status: Accessor<SessionStatus>
   showReasoningSummaries: Accessor<boolean>
+  revert?: Accessor<RevertBoundary | undefined>
 }) {
-  const messageByID = createMemo(() => new Map(input.messages().map((message) => [message.id, message] as const)))
+  const visibleMessages = createMemo(() => selectVisibleMessages(input.messages(), input.revert?.()))
+  const messageByID = createMemo(() => new Map(visibleMessages().map((message) => [message.id, message] as const)))
+  const parts = (messageID: string) => visiblePartsForMessage(messageID, input.parts(messageID), input.revert?.())
   const assistantMessagesByParent = createMemo(() => {
     const result = new Map<string, AssistantMessage[]>()
-    input.messages().forEach((message) => {
+    visibleMessages().forEach((message) => {
       if (message.role !== "assistant") return
       const messages = result.get(message.parentID)
       if (messages) {
@@ -30,21 +34,19 @@ export function createTimelineProjection(input: {
     return result
   })
   const activeMessageID = createMemo(() => {
-    const parentID = input
-      .messages()
-      .findLast(
-        (message): message is AssistantMessage =>
-          message.role === "assistant" && typeof message.time.completed !== "number",
-      )?.parentID
+    const parentID = visibleMessages().findLast(
+      (message): message is AssistantMessage =>
+        message.role === "assistant" && typeof message.time.completed !== "number",
+    )?.parentID
     if (parentID) {
-      const messages = input.messages()
+      const messages = visibleMessages()
       const result = Binary.search(messages, parentID, (message) => message.id)
       const message = result.found ? messages[result.index] : messages.find((item) => item.id === parentID)
       if (message?.role === "user") return message.id
     }
 
     if (input.status().type === "idle") return
-    return input.messages().findLast((message) => message.role === "user")?.id
+    return visibleMessages().findLast((message) => message.role === "user")?.id
   })
   const messageRowMemos = createMemo(
     mapArray(input.userMessages, (userMessage, indexAccessor) =>
@@ -53,7 +55,7 @@ export function createTimelineProjection(input: {
           previous,
           Timeline.constructMessageRows(
             userMessage,
-            input.parts,
+            parts,
             assistantMessagesByParent().get(userMessage.id) ?? emptyAssistantMessages,
             indexAccessor(),
             input.showReasoningSummaries(),

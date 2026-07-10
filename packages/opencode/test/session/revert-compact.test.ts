@@ -386,6 +386,42 @@ describe("revert + compact workflow", () => {
   )
 
   it.live(
+    "preview for partID includes the next user restore boundary",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+
+          const info = yield* session.create({})
+          const sid = info.id
+
+          const u1 = yield* user(sid)
+          const a1 = yield* assistant(sid, u1.id, dir)
+          yield* text(sid, a1.id, "kept answer")
+          const p2 = yield* tool(sid, a1.id)
+          const u2 = yield* user(sid)
+          yield* text(sid, u2.id, "second question")
+          const u3 = yield* user(sid)
+          yield* text(sid, u3.id, "third question")
+
+          yield* session.setRevert({
+            sessionID: sid,
+            revert: { messageID: a1.id, partID: p2.id },
+            summary: { additions: 0, deletions: 0, files: 0 },
+          })
+
+          const preview = yield* revert.preview({ sessionID: sid })
+          expect(preview?.partID).toBe(p2.id)
+          expect(preview?.userCount).toBe(2)
+          expect(preview?.nextMessageID).toBe(u2.id)
+          expect(preview?.items.map((item) => item.id)).toEqual([a1.id, u2.id, u3.id])
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
     "cleanup removes messages after revert point but keeps earlier ones",
     provideTmpdirInstance(
       (dir) =>

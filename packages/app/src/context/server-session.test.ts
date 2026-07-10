@@ -136,9 +136,12 @@ const retryImmediately: typeof retry = async (task, options = {}) => {
   }
 }
 
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+
 function setup(sessions: Record<string, Session>) {
   const get: unknown[] = []
   const messages: unknown[] = []
+  const message: unknown[] = []
   const client = {
     session: {
       get: async (input: unknown) => {
@@ -150,11 +153,39 @@ function setup(sessions: Record<string, Session>) {
         messages.push(input)
         return response()
       },
+      message: async (input: unknown) => {
+        message.push(input)
+        return { data: { info: userMessage("boundary", { sessionID: "root", time: { created: 2 } }), parts: [] } }
+      },
       diff: async () => ({ data: [] }),
       todo: async () => ({ data: [] }),
     },
   } as unknown as OpencodeClient
-  return { get, messages, store: createServerSession(client) }
+  return { get, message, messages, store: createServerSession(client) }
+}
+
+function revertClient(
+  pages: MessageResponse[],
+  boundary = userMessage("boundary", { sessionID: "root", time: { created: 2 } }),
+  info: Session = session("root"),
+) {
+  let index = 0
+  const messages: unknown[] = []
+  const message: unknown[] = []
+  const client = {
+    session: {
+      get: async () => ({ data: info }),
+      messages: async (input: unknown) => {
+        messages.push(input)
+        return pages[index++] ?? response()
+      },
+      message: async (input: unknown) => {
+        message.push(input)
+        return { data: { info: boundary, parts: [] } }
+      },
+    },
+  } as unknown as OpencodeClient
+  return { client, message, messages }
 }
 
 describe("server session", () => {
@@ -410,6 +441,149 @@ describe("server session", () => {
     expect(store.data.part[assistant.id]).toEqual([live])
   })
 
+  test("keeps fetched messages in chronological order", async () => {
+    const first = userMessage("msg_9", { time: { created: 1 } })
+    const second = userMessage("msg_2", { time: { created: 2 } })
+    const third = userMessage("msg_1", { time: { created: 3 } })
+    const store = createServerSession(
+      messageClient(
+        response([
+          { info: third, parts: [] },
+          { info: first, parts: [] },
+          { info: second, parts: [] },
+        ]),
+      ),
+    )
+
+    await store.sync("child")
+
+    expect(store.data.message.child.map((message) => message.id)).toEqual(["msg_9", "msg_2", "msg_1"])
+  })
+
+  test("reloads cached messages when remembered revert boundary changes", async () => {
+    const ctx = setup({})
+    ctx.store.remember(session("root"))
+    ctx.store.optimistic.add({ sessionID: "root", message: userMessage("cached", { sessionID: "root" }), parts: [] })
+
+    ctx.store.remember({ ...session("root"), revert: { messageID: "boundary", partID: "part" } })
+    await tick()
+
+    expect(ctx.messages).toEqual([{ sessionID: "root", limit: 2, before: undefined }])
+    expect(ctx.message).toEqual([{ sessionID: "root", messageID: "boundary" }])
+  })
+
+  test("repairs cached revert sessions that do not contain a visible user before the boundary", async () => {
+    const cached = userMessage("cached", { sessionID: "root", time: { created: 3 } })
+    const older = userMessage("older", { sessionID: "root", time: { created: 1 } })
+    const { client, message, messages } = revertClient([
+      response([{ info: cached, parts: [] }]),
+      response([{ info: older, parts: [] }]),
+    ])
+    const store = createServerSession(client)
+    await store.sync("root")
+
+    store.set("info", "root", { ...session("root"), revert: { messageID: "boundary", partID: "part" } })
+    await store.sync("root")
+
+    expect(messages).toEqual([
+      { sessionID: "root", limit: 2, before: undefined },
+      { sessionID: "root", limit: 1, before: undefined },
+    ])
+    expect(message).toEqual([{ sessionID: "root", messageID: "boundary" }])
+  })
+
+  test("does not repair a complete part-level revert cache when the boundary user is visible", async () => {
+    const boundary = userMessage("boundary", { sessionID: "root", time: { created: 2 } })
+    const { client, message, messages } = revertClient([response([{ info: boundary, parts: [] }])], boundary)
+    const store = createServerSession(client)
+    await store.sync("root")
+
+    store.set("info", "root", { ...session("root"), revert: { messageID: "boundary", partID: "part" } })
+    await store.sync("root")
+
+    expect(messages).toEqual([{ sessionID: "root", limit: 2, before: undefined }])
+    expect(message).toEqual([])
+  })
+
+  test("does not repeatedly repair a complete whole-message revert at the first user", async () => {
+    const boundary = userMessage("boundary", { sessionID: "root", time: { created: 2 } })
+    const { client, message, messages } = revertClient([response([{ info: boundary, parts: [] }])], boundary)
+    const store = createServerSession(client)
+    await store.sync("root")
+
+    store.set("info", "root", { ...session("root"), revert: { messageID: "boundary" } })
+    await store.sync("root")
+
+    expect(messages).toEqual([{ sessionID: "root", limit: 2, before: undefined }])
+    expect(message).toEqual([])
+  })
+
+  test("repairs uncached sessions when resolve discovers a revert boundary after the first load", async () => {
+    const cached = userMessage("cached", { sessionID: "root", time: { created: 3 } })
+    const older = userMessage("older", { sessionID: "root", time: { created: 1 } })
+    const { client, message, messages } = revertClient(
+      [response([{ info: cached, parts: [] }]), response([{ info: older, parts: [] }])],
+      undefined,
+      { ...session("root"), revert: { messageID: "boundary" } },
+    )
+    const store = createServerSession(client)
+
+    await store.sync("root")
+
+    expect(messages).toEqual([
+      { sessionID: "root", limit: 2, before: undefined },
+      { sessionID: "root", limit: 1, before: undefined },
+    ])
+    expect(message).toEqual([{ sessionID: "root", messageID: "boundary" }])
+  })
+
+  test("does not expose raw hidden cursors after terminal revert repair", async () => {
+    const newer = userMessage("newer", { sessionID: "root", time: { created: 3 } })
+    const { client, message, messages } = revertClient(
+      [response([{ info: newer, parts: [] }], "raw-hidden-older")],
+      undefined,
+      { ...session("root"), revert: { messageID: "boundary" } },
+    )
+    const store = createServerSession(client)
+
+    await store.sync("root")
+
+    expect(messages).toEqual([
+      { sessionID: "root", limit: 2, before: undefined },
+      { sessionID: "root", limit: 1, before: undefined },
+    ])
+    expect(message).toEqual([{ sessionID: "root", messageID: "boundary" }])
+    expect(store.history.more("root")).toBe(false)
+  })
+
+  test("uses a nonzero page size when repairing an empty cached revert session", async () => {
+    const ctx = setup({ root: session("root") })
+    await ctx.store.sync("root")
+
+    ctx.store.set("info", "root", { ...session("root"), revert: { messageID: "boundary" } })
+    await ctx.store.sync("root")
+
+    expect(ctx.messages).toEqual([
+      { sessionID: "root", limit: 2, before: undefined },
+      { sessionID: "root", limit: 2, before: undefined },
+    ])
+    expect(ctx.message).toEqual([{ sessionID: "root", messageID: "boundary" }])
+  })
+
+  test("uses a nonzero page size when remember reloads an empty cached revert session", async () => {
+    const ctx = setup({ root: session("root") })
+    await ctx.store.sync("root")
+
+    ctx.store.remember({ ...session("root"), revert: { messageID: "boundary" } })
+    await tick()
+
+    expect(ctx.messages).toEqual([
+      { sessionID: "root", limit: 2, before: undefined },
+      { sessionID: "root", limit: 2, before: undefined },
+    ])
+    expect(ctx.message).toEqual([{ sessionID: "root", messageID: "boundary" }])
+  })
+
   test("merges live events into the initial page", async () => {
     const pending = deferredResponse()
     const user = userMessage("message-1")
@@ -425,6 +599,26 @@ describe("server session", () => {
 
     expect(store.data.message.child).toEqual([user, live])
     expect(store.data.part[live.id]).toEqual([livePart])
+  })
+
+  test("merges live events by chronology, not ID", async () => {
+    const pending = deferredResponse()
+    const first = userMessage("msg_9", { time: { created: 1 } })
+    const live = userMessage("msg_2", { time: { created: 2 } })
+    const third = userMessage("msg_1", { time: { created: 3 } })
+    const store = createServerSession(messageClient(pending.promise))
+    const loading = store.sync("child")
+
+    store.apply({ type: "message.updated", properties: { info: live } })
+    pending.resolve(
+      response([
+        { info: first, parts: [] },
+        { info: third, parts: [] },
+      ]),
+    )
+    await loading
+
+    expect(store.data.message.child.map((message) => message.id)).toEqual(["msg_9", "msg_2", "msg_1"])
   })
 
   test("preserves same-ID live updates over the initial page", async () => {
@@ -1289,7 +1483,7 @@ describe("server session", () => {
 
     await store.sync("child", { force: true })
 
-    expect(store.data.message.child).toEqual([boundary, older])
+    expect(store.data.message.child).toEqual([older, boundary])
   })
 
   test("preserves a part update for a message being loaded from history", async () => {

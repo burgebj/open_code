@@ -1,4 +1,5 @@
 import { Binary } from "@opencode-ai/core/util/binary"
+import { linkParam, parseLinkHeader } from "@opencode-ai/core/util/link-header"
 import { retry } from "@opencode-ai/core/util/retry"
 import type {
   Message,
@@ -16,7 +17,9 @@ import { createStore, produce, reconcile } from "solid-js/store"
 import { diffs as cleanDiffs, message as cleanMessage } from "@/utils/diffs"
 import { sessionNotFoundError } from "@/utils/server-errors"
 import { rootSession } from "@/utils/session-route"
+import { boundaryFromMessageResponse } from "@opencode-ai/core/util/revert-boundary"
 import { dropSessionCaches, pickSessionCacheEvictions, SESSION_CACHE_LIMIT } from "./global-sync/session-cache"
+import { hasVisibleUserBeforeRevert, loadRevertAwareLatestPage } from "./revert-page"
 
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 const cmpMessage = (a: Message, b: Message) => a.time.created - b.time.created || cmp(a.id, b.id)
@@ -26,6 +29,28 @@ const historyMessagePageSize = 200
 const sessionInfoLimit = 2_048
 const emptyIDs: ReadonlySet<string> = new Set()
 
+function nextBefore(link: string | null, fallback?: string | null) {
+  const links = parseLinkHeader(link ?? "")
+  return linkParam(links.next, "before") ?? linkParam(links.prev, "before") ?? fallback ?? undefined
+}
+
+function messageIndex(messages: readonly Message[] | undefined, id: string) {
+  return messages?.findIndex((message) => message.id === id) ?? -1
+}
+
+function insertMessage(messages: Message[], message: Message) {
+  let left = 0
+  let right = messages.length
+  while (left < right) {
+    const mid = (left + right) >>> 1
+    const current = messages[mid]
+    if (!current) break
+    if (cmpMessage(current, message) < 0) left = mid + 1
+    else right = mid
+  }
+  messages.splice(left, 0, message)
+}
+
 type OptimisticItem = {
   message: Message
   parts: Part[]
@@ -33,11 +58,17 @@ type OptimisticItem = {
   confirmedMessage?: boolean
 }
 
+type OptimisticStore = {
+  message: Record<string, Message[] | undefined>
+  part: Record<string, Part[] | undefined>
+}
+
 type MessagePage = {
   session: Message[]
   part: { id: string; part: Part[] }[]
   cursor?: string
   complete: boolean
+  clearedRevert?: boolean
 }
 
 // Most markers describe the current HTTP attempt; deltaParts persists non-durable stream state across retries.
@@ -59,24 +90,32 @@ type MessageLoadBaseline = Pick<
   "touchedMessages" | "retainedMessages" | "touchedParts" | "clearedMessageParts"
 >
 
-function mergeOptimisticPage(page: MessagePage, items: OptimisticItem[]) {
-  if (items.length === 0) return { ...page, observed: [] as { messageID: string; parts: Part[] }[] }
+const hasParts = (parts: Part[] | undefined, want: Part[]) => {
+  if (!parts) return want.length === 0
+  return want.every((part) => Binary.search(parts, part.id, (item) => item.id).found)
+}
+
+export function mergeOptimisticPage(page: MessagePage, items: OptimisticItem[]) {
+  if (items.length === 0)
+    return { ...page, observed: [] as { messageID: string; parts: Part[] }[], confirmed: [] as string[] }
   const session = [...page.session]
   const part = new Map(page.part.map((item) => [item.id, item.part]))
   const observed: { messageID: string; parts: Part[] }[] = []
+  const confirmed: string[] = []
   for (const item of items) {
-    const result = Binary.search(session, item.message.id, (message) => message.id)
-    if (!result.found) session.splice(result.index, 0, item.message)
+    const found = messageIndex(session, item.message.id) !== -1
+    if (!found) insertMessage(session, item.message)
     const current = part.get(item.message.id)
-    const confirmed = result.found
+    if (found && hasParts(current, item.parts)) confirmed.push(item.message.id)
+    const confirmedParts = found
       ? item.parts.filter((part) => Binary.search(current ?? [], part.id, (value) => value.id).found)
       : []
-    if (result.found) observed.push({ messageID: item.message.id, parts: confirmed })
+    if (found) observed.push({ messageID: item.message.id, parts: confirmedParts })
     part.set(
       item.message.id,
       merge(
-        result.found ? (current ?? []) : merge(item.confirmedParts ?? [], current ?? []),
-        item.parts.filter((part) => !confirmed.includes(part)),
+        found ? (current ?? []) : merge(item.confirmedParts ?? [], current ?? []),
+        item.parts.filter((part) => !confirmedParts.includes(part)),
       ),
     )
   }
@@ -85,7 +124,27 @@ function mergeOptimisticPage(page: MessagePage, items: OptimisticItem[]) {
     session,
     part: [...part.entries()].sort((a, b) => cmp(a[0], b[0])).map(([id, parts]) => ({ id, part: parts })),
     observed,
+    confirmed,
   }
+}
+
+export function applyOptimisticAdd(draft: OptimisticStore, input: OptimisticItem & { sessionID: string }) {
+  const messages = draft.message[input.sessionID]
+  if (messages) {
+    if (messageIndex(messages, input.message.id) === -1) insertMessage(messages, input.message)
+  } else {
+    draft.message[input.sessionID] = [input.message]
+  }
+  draft.part[input.message.id] = input.parts.filter((part) => !!part?.id).sort((a, b) => cmp(a.id, b.id))
+}
+
+export function applyOptimisticRemove(draft: OptimisticStore, input: { sessionID: string; messageID: string }) {
+  const messages = draft.message[input.sessionID]
+  if (messages) {
+    const index = messageIndex(messages, input.messageID)
+    if (index !== -1) messages.splice(index, 1)
+  }
+  delete draft.part[input.messageID]
 }
 
 function runInflight(map: Map<string, Promise<void>>, key: string, task: () => Promise<void>) {
@@ -104,6 +163,12 @@ function merge<T extends { id: string }>(a: readonly T[], b: readonly T[]) {
   return [...items.values()].sort((x, y) => cmp(x.id, y.id))
 }
 
+function mergeMessages(a: readonly Message[], b: readonly Message[]) {
+  const items = new Map(a.map((item) => [item.id, item] as const))
+  for (const item of b) items.set(item.id, item)
+  return [...items.values()].sort(cmpMessage)
+}
+
 function reconcileFetched<T extends { id: string }>(
   fetched: T[],
   current: readonly T[],
@@ -111,6 +176,7 @@ function reconcileFetched<T extends { id: string }>(
     touched?: ReadonlySet<string>
     retained?: ReadonlySet<string>
     preserveUnfetched?: boolean | ((item: T) => boolean)
+    compare?: (a: T, b: T) => number
   } = {},
 ) {
   const result = new Map(fetched.map((item) => [item.id, item]))
@@ -132,7 +198,7 @@ function reconcileFetched<T extends { id: string }>(
     if (item) result.set(id, item)
     if (!item) result.delete(id)
   }
-  return [...result.values()].sort((a, b) => cmp(a.id, b.id))
+  return [...result.values()].sort(options.compare ?? ((a, b) => cmp(a.id, b.id)))
 }
 
 export function createServerSession(client: OpencodeClient, options?: { retry?: typeof retry }) {
@@ -190,6 +256,12 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
   })
 
   const remember = (session: Session) => {
+    const previous = data.info[session.id]
+    const reloadMessages =
+      !!previous &&
+      data.message[session.id] !== undefined &&
+      !session.time.archived &&
+      (previous?.revert?.messageID !== session.revert?.messageID || previous?.revert?.partID !== session.revert?.partID)
     setData("info", session.id, reconcile(session))
     infoSeen.delete(session.id)
     infoSeen.add(session.id)
@@ -230,6 +302,21 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
         "info",
         produce((draft) => stale.forEach((sessionID) => delete draft[sessionID])),
       )
+    }
+    if (reloadMessages) {
+      generations.set(session.id, {})
+      inflight.delete(session.id)
+      setMeta("loading", session.id, false)
+      const limit = meta.limit[session.id] ?? initialMessagePageSize
+      // Fire-and-forget reload: on failure the cached window stays visible and the next
+      // sync() detects the unrepaired revert boundary and retries.
+      void loadMessages(
+        session.id,
+        limit === 0 ? initialMessagePageSize : limit,
+        undefined,
+        undefined,
+        session.revert,
+      ).catch(() => {})
     }
     return session
   }
@@ -342,8 +429,7 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
     if (!load) return
     // A part event keeps an existing parent when the fetched page omits it without overriding fetched metadata.
     const messages = data.message[sessionID]
-    if (messages && Binary.search(messages, messageID, (message) => message.id).found)
-      load.retainedMessages.add(messageID)
+    if (messageIndex(messages, messageID) !== -1) load.retainedMessages.add(messageID)
     const parts = load.touchedParts.get(messageID)
     if (parts) {
       parts.add(partID)
@@ -366,16 +452,14 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
       load.touchedParts.set(messageID, new Set(parts))
       load.carriedDeltaParts.set(messageID, new Set(parts))
       const messages = data.message[sessionID]
-      if (messages && Binary.search(messages, messageID, (message) => message.id).found)
-        load.retainedMessages.add(messageID)
+      if (messageIndex(messages, messageID) !== -1) load.retainedMessages.add(messageID)
     }
     for (const [messageID, parts] of load.removedParts) {
       const touched = load.touchedParts.get(messageID) ?? new Set<string>()
       parts.forEach((partID) => touched.add(partID))
       load.touchedParts.set(messageID, touched)
       const messages = data.message[sessionID]
-      if (messages && Binary.search(messages, messageID, (message) => message.id).found)
-        load.retainedMessages.add(messageID)
+      if (messageIndex(messages, messageID) !== -1) load.retainedMessages.add(messageID)
     }
     for (const [messageID, parts] of load.optimisticParts) {
       load.removedMessages.delete(messageID)
@@ -467,21 +551,59 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
       pickSessionCacheEvictions({ seen, keep: sessionID, limit: SESSION_CACHE_LIMIT, preserve: protectedSessions() }),
     )
 
-  const fetchMessages = async (sessionID: string, limit: number, before?: string, onAttempt?: () => void) => {
+  const fetchMessages = async (
+    sessionID: string,
+    limit: number,
+    before?: string,
+    onAttempt?: () => void,
+    revert?: Session["revert"],
+  ) => {
+    const toPage = (response: Awaited<ReturnType<typeof client.session.messages>>) => {
+      const items = (response.data ?? []).filter((item) => !!item?.info?.id)
+      const cursor = nextBefore(
+        response.response.headers.get("Link"),
+        response.response.headers.get("X-Next-Cursor") ?? response.response.headers.get("x-next-cursor"),
+      )
+      return {
+        session: items.map((item) => cleanMessage(item.info)).sort(cmpMessage),
+        part: items.map((item) => ({
+          id: item.info.id,
+          part: item.parts.filter((part) => !!part?.id).sort((a, b) => cmp(a.id, b.id)),
+        })),
+        cursor,
+        complete: !cursor,
+      }
+    }
+
     const response = await (options?.retry ?? retry)(() => {
       onAttempt?.()
       return client.session.messages({ sessionID, limit, before })
     })
-    const items = (response.data ?? []).filter((item) => !!item?.info?.id)
-    return {
-      session: items.map((item) => cleanMessage(item.info)).sort((a, b) => cmp(a.id, b.id)),
-      part: items.map((item) => ({
-        id: item.info.id,
-        part: item.parts.filter((part) => !!part?.id).sort((a, b) => cmp(a.id, b.id)),
-      })),
-      cursor: response.response.headers.get("x-next-cursor") ?? undefined,
-      complete: !response.response.headers.get("x-next-cursor"),
-    }
+    const page = toPage(response)
+    if (before) return page
+    return loadRevertAwareLatestPage({
+      current: page,
+      revert,
+      fetchMessage: (messageID) =>
+        (options?.retry ?? retry)(() => client.session.message({ sessionID, messageID }, { throwOnError: false })).then(
+          (result) => {
+            const boundary = boundaryFromMessageResponse(result)
+            if (!boundary) return undefined
+            const cursor = "cursor" in boundary ? boundary.cursor : undefined
+            return {
+              info: cleanMessage(boundary.info),
+              parts: boundary.parts.filter((part) => !!part?.id).sort((a, b) => cmp(a.id, b.id)),
+              cursor: typeof cursor === "string" ? cursor : undefined,
+            }
+          },
+        ),
+      // Boundary repair walks assistant-heavy stretches; the sync limit (often the tiny
+      // initial page size) would turn that walk into dozens of sequential requests.
+      fetchPage: (cursor) =>
+        (options?.retry ?? retry)(() =>
+          client.session.messages({ sessionID, limit: Math.max(limit, historyMessagePageSize), before: cursor }),
+        ).then(toPage),
+    })
   }
 
   const fetchMessage = async (sessionID: string, messageID: string, onAttempt?: () => void) => {
@@ -578,10 +700,12 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
       touched: touchedMessages,
       retained: load?.retainedMessages,
       preserveUnfetched,
+      compare: cmpMessage,
     })
     batch(() => {
       const messageIDs = replaceMessages(sessionID, messages)
       replaceParts(sessionID, merged.part, messageIDs, load)
+      if (merged.clearedRevert) setData("info", sessionID, (info) => (info ? { ...info, revert: undefined } : info))
       const orphans = orphanParts.get(sessionID)
       if (cleanupOrphans && page.complete && orphans) {
         for (const messageID of orphans) {
@@ -596,7 +720,13 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
     })
   }
 
-  const loadMessages = async (sessionID: string, limit: number, before?: string, mode?: "replace" | "prepend") => {
+  const loadMessages = async (
+    sessionID: string,
+    limit: number,
+    before?: string,
+    mode?: "replace" | "prepend",
+    revert?: Session["revert"],
+  ) => {
     if (meta.loading[sessionID]) return
     const active = generation(sessionID)
     const load: MessageLoadState = {
@@ -615,7 +745,7 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
     setMeta("loading", sessionID, true)
     let applied = false
     try {
-      const page = await fetchMessages(sessionID, limit, before, () => resetMessageLoad(sessionID, load))
+      const page = await fetchMessages(sessionID, limit, before, () => resetMessageLoad(sessionID, load), revert)
       const first = page.session.reduce<Message | undefined>(
         (oldest, message) => (!oldest || cmpMessage(message, oldest) < 0 ? message : oldest),
         undefined,
@@ -656,7 +786,7 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
           ? page
           : {
               ...page,
-              session: merge(
+              session: mergeMessages(
                 page.session,
                 parents.map((parent) => parent.message),
               ),
@@ -692,14 +822,38 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
   const sync = (sessionID: string, options?: { force?: boolean; messageLimit?: number }) => {
     touch(sessionID)
     return runInflight(inflight, sessionID, async () => {
+      const sessionInfo = data.info[sessionID]
       const cached = data.message[sessionID] !== undefined && meta.limit[sessionID] !== undefined
-      if (cached && data.info[sessionID] && !options?.force) return
-      await Promise.all([
-        resolve(sessionID, options),
-        cached && !options?.force
+      const needsRevertRepair = (revert?: Session["revert"]) => {
+        if (!revert?.messageID || data.message[sessionID] === undefined || meta.limit[sessionID] === undefined)
+          return false
+        const messages = data.message[sessionID] ?? []
+        const boundaryLoaded = messages.some((message) => message.id === revert.messageID)
+        return !hasVisibleUserBeforeRevert(messages, revert) && !(meta.complete[sessionID] && boundaryLoaded)
+      }
+      const needsExistingRevertRepair = needsRevertRepair(sessionInfo?.revert)
+      const canReuseCached = !!(cached && sessionInfo && !needsExistingRevertRepair)
+      const messageLimit = () => options?.messageLimit ?? meta.limit[sessionID] ?? initialMessagePageSize
+      const repairMessageLimit = () => {
+        const limit = messageLimit()
+        return limit === 0 ? initialMessagePageSize : limit
+      }
+      if (canReuseCached && !options?.force) return
+      const resolving = sessionInfo && !options?.force ? Promise.resolve(sessionInfo) : resolve(sessionID, options)
+      const loading =
+        cached && !options?.force && !needsExistingRevertRepair
           ? Promise.resolve()
-          : loadMessages(sessionID, options?.messageLimit ?? meta.limit[sessionID] ?? initialMessagePageSize),
-      ])
+          : loadMessages(
+              sessionID,
+              needsExistingRevertRepair ? repairMessageLimit() : messageLimit(),
+              undefined,
+              undefined,
+              sessionInfo?.revert,
+            )
+      const nextSession = await resolving
+      await loading
+      if (!sessionInfo?.revert?.messageID && nextSession.revert?.messageID && needsRevertRepair(nextSession.revert))
+        await loadMessages(sessionID, repairMessageLimit(), undefined, undefined, nextSession.revert)
     })
   }
 
@@ -711,7 +865,9 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
       (meta.complete[sessionID] || (data.message[sessionID]?.length ?? 0) >= limit)
     )
       return
-    await runInflight(inflight, sessionID, () => loadMessages(sessionID, limit))
+    await runInflight(inflight, sessionID, () =>
+      loadMessages(sessionID, limit, undefined, undefined, data.info[sessionID]?.revert),
+    )
   }
 
   const eventSessionID = (event: { type: string; properties?: unknown }) => {
@@ -805,14 +961,12 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
           setData("message", info.sessionID, [info])
           return
         }
-        const result = Binary.search(messages, info.id, (message) => message.id)
-        if (result.found) setData("message", info.sessionID, result.index, reconcile(info))
-        if (!result.found)
-          setData("message", info.sessionID, (value = []) => {
-            const next = value.slice()
-            next.splice(result.index, 0, info)
-            return next
-          })
+        setData("message", info.sessionID, (value = []) =>
+          mergeMessages(
+            value.filter((message) => message.id !== info.id),
+            [info],
+          ),
+        )
         return
       }
       case "message.removed": {
@@ -835,8 +989,8 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
           produce((draft) => {
             const messages = draft.message[props.sessionID]
             if (messages) {
-              const result = Binary.search(messages, props.messageID, (message) => message.id)
-              if (result.found) messages.splice(result.index, 1)
+              const index = messageIndex(messages, props.messageID)
+              if (index !== -1) messages.splice(index, 1)
             }
             deleteMessageParts(draft, props.messageID)
           }),
@@ -848,7 +1002,7 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
         if (SKIP_PARTS.has(part.type)) return
         const messages = data.message[part.sessionID]
         const load = messageLoads.get(part.sessionID)
-        const missing = !messages || !Binary.search(messages, part.messageID, (message) => message.id).found
+        const missing = messageIndex(messages, part.messageID) === -1
         // Outside a page load, accepting a part without its ordered parent event would create an unbounded orphan.
         if (
           missing &&
@@ -1092,7 +1246,7 @@ export function createServerSession(client: OpencodeClient, options?: { retry?: 
         if (items) items.set(input.message.id, { ...input, parts, confirmedParts: [] })
         if (!items)
           optimistic.set(input.sessionID, new Map([[input.message.id, { ...input, parts, confirmedParts: [] }]]))
-        setData("message", input.sessionID, (messages = []) => merge(messages, [input.message]))
+        setData("message", input.sessionID, (messages = []) => mergeMessages(messages, [input.message]))
         setData(
           "part_text_accum_delta",
           produce((draft) => {

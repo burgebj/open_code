@@ -359,11 +359,14 @@ describe("session HttpApi", () => {
         expect(nextCursor).toBeTruthy()
         expect(messagePage[0]?.parts[0]).toMatchObject({ type: "text" })
 
-        expect(
-          (yield* request(`${pathFor(SessionPaths.messages, { sessionID: parent.id })}?before=${nextCursor}`, {
-            headers,
-          })).status,
-        ).toBe(400)
+        const previousMessages = yield* request(
+          `${pathFor(SessionPaths.messages, { sessionID: parent.id })}?before=${nextCursor}`,
+          { headers },
+        )
+        expect(previousMessages.status).toBe(200)
+        expect((yield* json<SessionV1.WithParts[]>(previousMessages)).map((item) => item.info.id)).toEqual([
+          message.info.id,
+        ])
         expect(
           (yield* request(`${pathFor(SessionPaths.messages, { sessionID: parent.id })}?limit=1&before=invalid`, {
             headers,

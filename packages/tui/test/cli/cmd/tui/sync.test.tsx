@@ -1,7 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { describe, expect, test } from "bun:test"
 import { tmpdir } from "../../../fixture/fixture"
-import { mount, wait } from "./sync-fixture"
+import { json, mount, wait } from "./sync-fixture"
 import type { GlobalEvent } from "@opencode-ai/sdk/v2"
 
 function branchEvent(branch: string, workspace?: string): GlobalEvent {
@@ -16,6 +16,39 @@ function branchEvent(branch: string, workspace?: string): GlobalEvent {
     },
   }
 }
+
+const sessionID = "ses_revert_window"
+const session = {
+  id: sessionID,
+  title: "revert",
+  time: { created: 0, updated: 0 },
+  version: "1.15.13",
+  directory: "/tmp/opencode/packages/tui",
+  revert: { messageID: "msg_boundary" },
+}
+const user = (id: string, created: number) => ({
+  id,
+  sessionID,
+  role: "user" as const,
+  agent: "build",
+  model: { providerID: "test", modelID: "model" },
+  time: { created },
+})
+const assistant = (id: string, created: number) => ({
+  id,
+  sessionID,
+  role: "assistant" as const,
+  agent: "build",
+  modelID: "model",
+  providerID: "test",
+  mode: "build",
+  parentID: "msg_boundary",
+  path: { cwd: session.directory, root: session.directory },
+  cost: 0,
+  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  time: { created, completed: created },
+})
+const link = (before: string) => `</session/${sessionID}/message?before=${before}>; rel="next"`
 
 describe("tui sync", () => {
   test("refresh scopes sessions by default and lists project sessions when disabled", async () => {
@@ -58,6 +91,66 @@ describe("tui sync", () => {
       await wait(() => sync.data.vcs?.branch === "feature")
 
       expect(sync.data.vcs?.branch).toBe("feature")
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
+  test("revert latest load inserts terminal boundary and drops raw hidden cursor", async () => {
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/kv.json`, "{}")
+    const { app, sync } = await mount((url) => {
+      if (url.pathname === `/session/${sessionID}`) return json(session)
+      if (url.pathname === `/session/${sessionID}/message`)
+        return json([{ info: assistant("msg_newer", 3), parts: [] }], {
+          headers: { link: link("raw-hidden-older") },
+        })
+      if (url.pathname === `/session/${sessionID}/message/msg_boundary`)
+        return json({ info: user("msg_boundary", 2), parts: [] })
+      if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`)
+        return json([])
+      return undefined
+    }, tmp.path)
+
+    try {
+      await sync.session.sync(sessionID)
+
+      expect(sync.data.message[sessionID].map((message) => message.id)).toEqual(["msg_boundary", "msg_newer"])
+      expect(sync.data.message_page[sessionID]).toMatchObject({ hasOlder: false, olderCursor: undefined })
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
+  test("revert latest load uses boundary cursor when prior user is already visible", async () => {
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/kv.json`, "{}")
+    const { app, sync } = await mount((url) => {
+      if (url.pathname === `/session/${sessionID}`) return json(session)
+      if (url.pathname === `/session/${sessionID}/message`)
+        return json(
+          [
+            { info: user("msg_prior", 1), parts: [] },
+            { info: assistant("msg_newer", 3), parts: [] },
+          ],
+          { headers: { link: link("raw-hidden-older") } },
+        )
+      if (url.pathname === `/session/${sessionID}/message/msg_boundary`)
+        return json({ info: user("msg_boundary", 2), parts: [], cursor: "boundary-older" })
+      if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`)
+        return json([])
+      return undefined
+    }, tmp.path)
+
+    try {
+      await sync.session.sync(sessionID)
+
+      expect(sync.data.message[sessionID].map((message) => message.id)).toEqual([
+        "msg_prior",
+        "msg_boundary",
+        "msg_newer",
+      ])
+      expect(sync.data.message_page[sessionID]).toMatchObject({ hasOlder: true, olderCursor: "boundary-older" })
     } finally {
       app.renderer.destroy()
     }
