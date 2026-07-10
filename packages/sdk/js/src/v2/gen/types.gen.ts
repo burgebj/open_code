@@ -2520,7 +2520,7 @@ export type ProviderAuthAuthorization = {
   instructions: string
 }
 
-export type ProviderAuthError1 = {
+export type ProviderAuthApiError = {
   name:
     | "BadRequest"
     | "ProviderAuthOauthMissing"
@@ -2645,6 +2645,64 @@ export type EventTuiSessionSelect = {
      */
     sessionID: string
   }
+}
+
+export type UsageResultError = {
+  code:
+    | "fetch_failed"
+    | "missing_auth"
+    | "missing_oauth"
+    | "missing_usage_token"
+    | "reauth_required"
+    | "unsupported_provider"
+  message: string
+  retryable: boolean
+}
+
+export type UsageResult = {
+  provider: string
+  displayName: string
+  status: "ok" | "stale" | "unavailable" | "unauthenticated" | "unsupported"
+  snapshot: {
+    windows: Array<{
+      id: string
+      label: string
+      usedPercent: number
+      windowMinutes: number | null
+      resetsAt: number | null
+    }>
+    credits: {
+      hasCredits: boolean
+      unlimited: boolean
+      balance: string | null
+      label?: string
+      overagePermitted?: boolean
+      total?: number | null
+      used?: number | null
+      remaining?: number | null
+    } | null
+    planType:
+      | "guest"
+      | "free"
+      | "go"
+      | "plus"
+      | "pro"
+      | "free_workspace"
+      | "team"
+      | "business"
+      | "education"
+      | "quorum"
+      | "k12"
+      | "enterprise"
+      | "edu"
+      | null
+    updatedAt: number
+  } | null
+  error?: UsageResultError
+}
+
+export type UsageResponse = {
+  results: Array<UsageResult>
 }
 
 export type Workspace = {
@@ -9379,9 +9437,9 @@ export type ProviderOauthAuthorizeData = {
 
 export type ProviderOauthAuthorizeErrors = {
   /**
-   * ProviderAuthError | InvalidRequestError
+   * ProviderAuthApiError | InvalidRequestError
    */
-  400: ProviderAuthError1 | InvalidRequestError
+  400: ProviderAuthApiError | InvalidRequestError
 }
 
 export type ProviderOauthAuthorizeError = ProviderOauthAuthorizeErrors[keyof ProviderOauthAuthorizeErrors]
@@ -9390,7 +9448,7 @@ export type ProviderOauthAuthorizeResponses = {
   /**
    * Authorization URL and method
    */
-  200: ProviderAuthAuthorization
+  200: ProviderAuthAuthorization | null
 }
 
 export type ProviderOauthAuthorizeResponse = ProviderOauthAuthorizeResponses[keyof ProviderOauthAuthorizeResponses]
@@ -9415,9 +9473,9 @@ export type ProviderOauthCallbackData = {
 
 export type ProviderOauthCallbackErrors = {
   /**
-   * ProviderAuthError | InvalidRequestError
+   * ProviderAuthApiError | InvalidRequestError
    */
-  400: ProviderAuthError1 | InvalidRequestError
+  400: ProviderAuthApiError | InvalidRequestError
 }
 
 export type ProviderOauthCallbackError = ProviderOauthCallbackErrors[keyof ProviderOauthCallbackErrors]
@@ -10994,6 +11052,36 @@ export type TuiControlResponseResponses = {
 }
 
 export type TuiControlResponseResponse = TuiControlResponseResponses[keyof TuiControlResponseResponses]
+
+export type UsageGetData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+    provider?: string
+    refresh?: boolean
+  }
+  url: "/usage"
+}
+
+export type UsageGetErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type UsageGetError = UsageGetErrors[keyof UsageGetErrors]
+
+export type UsageGetResponses = {
+  /**
+   * Usage response
+   */
+  200: UsageResponse
+}
+
+export type UsageGetResponse = UsageGetResponses[keyof UsageGetResponses]
 
 export type ExperimentalWorkspaceAdapterListData = {
   body?: never

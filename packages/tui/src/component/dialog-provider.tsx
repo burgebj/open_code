@@ -251,8 +251,8 @@ function AutoMethod(props: AutoMethodProps) {
         desc: "Copy provider code",
         group: "Dialog",
         cmd: () => {
-          const code =
-            props.authorization.instructions.match(/[A-Z0-9]{4}-[A-Z0-9]{4,5}/)?.[0] ?? props.authorization.url
+          const codes = props.authorization.instructions.match(/[A-Z0-9]{4}-[A-Z0-9]{4,5}/g)
+          const code = codes?.length ? codes.join("\n") : props.authorization.url
           clipboard
             .write?.(code)
             .then(() => toast.show({ message: "Copied to clipboard", variant: "info" }))
@@ -278,8 +278,7 @@ function AutoMethod(props: AutoMethodProps) {
       dialog.clear()
       return
     }
-    await sdk.client.instance.dispose()
-    await sync.bootstrap()
+    await refreshProviderState(sdk, sync)
     dialog.replace(() => <DialogModel providerID={props.providerID} />)
   })
 
@@ -316,6 +315,7 @@ function CodeMethod(props: CodeMethodProps) {
   const sdk = useSDK()
   const sync = useSync()
   const dialog = useDialog()
+  const toast = useToast()
   const [error, setError] = createSignal(false)
 
   return (
@@ -329,8 +329,7 @@ function CodeMethod(props: CodeMethodProps) {
           code: value,
         })
         if (!error) {
-          await sdk.client.instance.dispose()
-          await sync.bootstrap()
+          await refreshProviderState(sdk, sync)
           dialog.replace(() => <DialogModel providerID={props.providerID} />)
           return
         }
@@ -466,4 +465,9 @@ async function PromptsMethod(props: PromptsMethodProps) {
     inputs[prompt.key] = value
   }
   return inputs
+}
+
+async function refreshProviderState(sdk: ReturnType<typeof useSDK>, sync: ReturnType<typeof useSync>) {
+  await sdk.client.instance.dispose()
+  await sync.bootstrap()
 }
