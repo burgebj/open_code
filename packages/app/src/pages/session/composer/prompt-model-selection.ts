@@ -1,7 +1,7 @@
 import { batch, createMemo, startTransition } from "solid-js"
+import { cycleModelVariant, getConfiguredAgentVariant, resolveModelVariant } from "@opencode-ai/core/util/model-variant"
 import { useModels } from "@/context/models"
 import type { ModelKey, ModelSelection } from "@/context/local"
-import { cycleModelVariant, getConfiguredAgentVariant, resolveModelVariant } from "@/context/model-variant"
 import { usePrompt } from "@/context/prompt"
 import { useSDK } from "@/context/sdk"
 import { useSync } from "@/context/sync"
@@ -91,12 +91,14 @@ export function createPromptModelSelection(input: { agent: () => { model?: Model
         return prompt.model.current()?.variant
       },
       current() {
+        const selected = this.selected()
         const resolved = resolveModelVariant({
           variants: this.list(),
-          selected: this.selected(),
+          selected,
           configured: this.configured(),
         })
         if (resolved) return resolved
+        if (selected === null) return
         const model = current()
         if (!model) return
         const saved = models.variant.get({ providerID: model.provider.id, modelID: model.id })

@@ -19,6 +19,7 @@ import { buildRequestParts } from "./build-request-parts"
 import { setCursorPosition } from "./editor-dom"
 import { formatServerError } from "@/utils/server-errors"
 import { ScopedKey } from "@/utils/server-scope"
+import { resolveModelVariantForRequest } from "@opencode-ai/core/util/model-variant"
 import { createPromptSubmissionState } from "./submission-state"
 
 type PendingPrompt = {
@@ -302,7 +303,11 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     const modelSelection = input.model ?? local.model
     const currentModel = modelSelection.current()
     const currentAgent = local.agent.current()
-    const variant = modelSelection.variant.current()
+    const selectedVariant = modelSelection.variant.selected()
+    const variant = resolveModelVariantForRequest({
+      selected: selectedVariant,
+      current: modelSelection.variant.current(),
+    })
     if (!currentModel || !currentAgent) {
       showToast({
         title: language.t("prompt.toast.modelAgentRequired.title"),
@@ -382,7 +387,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           local.session.promote(sessionDirectory, session.id, {
             agent: currentAgent.name,
             model: { providerID: currentModel.provider.id, modelID: currentModel.id },
-            variant: variant ?? null,
+            variant: selectedVariant,
           })
           layout.handoff.setTabs(base64Encode(sessionDirectory), session.id)
           const draftID = search.draftId
